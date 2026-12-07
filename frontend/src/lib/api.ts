@@ -966,6 +966,56 @@ export interface ConsolidatedPositionsResponse {
   venue_positions?: ConsolidatedPosition[];
 }
 
+/** One open position on an account: a perpetual, or a spot holding. */
+export interface OpenPosition {
+  kind: "perpetual" | "spot";
+  account: string;
+  connector: string;
+  trading_pair: string;
+  side: string;
+  amount: number;
+  closable: number;
+  entry_price: number | null;
+  mark_price: number | null;
+  unrealized_pnl: number | null;
+  leverage: number | null;
+  value: number | null;
+  quote: string;
+  min_order_size: number;
+  min_notional: number;
+  amount_step: number;
+  price_step: number;
+  market_ok: boolean;
+}
+
+export interface OpenPositionsResponse {
+  positions: OpenPosition[];
+  errors: string[];
+}
+
+export interface ClosePositionRequest {
+  kind: "perpetual" | "spot";
+  account: string;
+  connector: string;
+  trading_pair: string;
+  side: string;
+  amount: number;
+  order_type: "LIMIT" | "MARKET";
+  price: number | null;
+}
+
+export interface ClosePositionResult {
+  status: string;
+  order_id: string;
+  trade_type: string;
+  amount: number;
+  price: number | null;
+  order_type: string;
+  trading_pair: string;
+  connector: string;
+  account: string;
+}
+
 export interface CandleData {
   timestamp: number;
   open: number;
@@ -3619,6 +3669,19 @@ export const api = {
   getConsolidatedPositions: (server: string) =>
     apiFetch<ConsolidatedPositionsResponse>(
       `/api/v1/servers/${encodeURIComponent(server)}/positions`,
+    ),
+
+  getOpenPositions: (server: string, refresh = false) =>
+    apiFetch<OpenPositionsResponse>(
+      `/api/v1/servers/${encodeURIComponent(server)}/open-positions${
+        refresh ? "?refresh=true" : ""
+      }`,
+    ),
+
+  closePosition: (server: string, body: ClosePositionRequest) =>
+    apiFetch<ClosePositionResult>(
+      `/api/v1/servers/${encodeURIComponent(server)}/positions/close`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
 
   getConnectedExchanges: (server: string) =>

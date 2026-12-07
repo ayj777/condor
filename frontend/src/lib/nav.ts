@@ -2,6 +2,7 @@ import {
   Bot,
   Brain,
   Droplets,
+  Layers,
   Settings,
   Swords,
   Wallet,
@@ -45,6 +46,7 @@ import {
 export const NAV_ITEMS = [
   { to: "/", icon: Brain, label: "Agents" },
   { to: "/portfolio", icon: Wallet, label: "Portfolio" },
+  { to: "/positions", icon: Layers, label: "Positions" },
   { to: "/trade", icon: Swords, label: "Trade" },
   { to: "/dex", icon: Droplets, label: "DEX" },
   { to: "/bots", icon: Bot, label: "Bots" },

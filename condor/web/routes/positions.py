@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from condor.fetchers.market_data import fetch_current_price
 from condor.server_data_service import ServerDataType, get_server_data_service
 from condor.web.auth import require_server_access
 from condor.web.models import WebUser
+from condor.web.routes._deeds import record_ui_deed
+from condor.web.routes._errors import upstream_error
 from config_manager import get_config_manager
 
 logger = logging.getLogger(__name__)
@@ -407,4 +411,357 @@ async def get_consolidated_positions(
         "executor_positions": executor_positions,
         "bot_positions": bot_positions,
         "venue_positions": venue_positions,
+    }
+
+
+class ClosePositionBody(BaseModel):
+    """A close of one open position. Size is in base units."""
+
+    kind: Literal["perpetual", "spot"]
+    account: str
+    connector: str
+    trading_pair: str
+    side: str = ""
+    amount: float
+    order_type: Literal["LIMIT", "MARKET"] = "LIMIT"
+    price: float | None = None
+
+
+def _order_id(result: object) -> str:
+    if not isinstance(result, dict):
+        return ""
+    for key in ("order_id", "client_order_id", "exchange_order_id"):
+        value = result.get(key)
+        if value:
+            return str(value)
+    return ""
+
+
+def _client_error(exc: Exception) -> str:
+    """A ValueError's message, without a URL a client exception might carry."""
+    text = str(exc).strip() or "The order was not sent."
+    if "://" in text or "http" in text.lower():
+        return "The order was not sent."
+    return text
+
+
+async def _mark_prices(client, rows: list[dict]) -> None:
+    """Fill a missing mark from the venue. A miss leaves the row as it was."""
+    from condor.fetchers.market_data import fetch_current_price
+
+    needed = []
+    for row in rows:
+        if row.get("mark_price"):
+            continue
+        connector = row.get("connector") or ""
+        pair = row.get("trading_pair") or ""
+        if connector and pair:
+            needed.append((connector, pair))
+    if not needed:
+        return
+    unique = list(dict.fromkeys(needed))
+    prices = await asyncio.gather(
+        *(fetch_current_price(client, conn, pair) for conn, pair in unique),
+        return_exceptions=True,
+    )
+    found = {}
+    for key, price in zip(unique, prices):
+        if isinstance(price, (int, float)) and price and float(price) > 0:
+            found[key] = float(price)
+    for row in rows:
+        price = found.get((row.get("connector") or "", row.get("trading_pair") or ""))
+        if not price or row.get("mark_price"):
+            continue
+        row["mark_price"] = price
+        if not row.get("value"):
+            row["value"] = float(row.get("amount") or 0) * price
+        entry = row.get("entry_price")
+        if row.get("kind") == "spot" and entry and row.get("unrealized_pnl") is None:
+            row["unrealized_pnl"] = (price - float(entry)) * float(row["amount"])
+
+
+async def _rules_map(name: str, connectors: set[str]) -> dict[str, object]:
+    """Trading rules per connector. A failure leaves that connector unknown."""
+    from condor.fetchers._identifiers import validate_identifier
+
+    async def one(connector: str):
+        try:
+            validate_identifier(connector, "connector name")
+            result = await get_server_data_service().get_or_fetch(
+                name, ServerDataType.TRADING_RULES, connector_name=connector
+            )
+        except Exception as exc:
+            logger.warning("Trading rules unavailable for %s: %s", connector, exc)
+            return connector, None
+        return connector, result if isinstance(result, dict) else None
+
+    pairs = await asyncio.gather(*(one(name_) for name_ in connectors))
+    return dict(pairs)
+
+
+@router.get("/servers/{name}/open-positions")
+async def get_open_positions(
+    name: str,
+    refresh: bool = Query(False),
+    user: WebUser = Depends(require_server_access),
+):
+    """Perpetual positions and spot holdings on this server.
+
+    A perpetual row is the exchange book (``trading.get_positions``). A spot
+    row is a non-quote balance. ``refresh`` bypasses the portfolio cache.
+    """
+    del user
+    from condor.fetchers.portfolio import dedupe_unified_accounts
+    from condor.fetchers.positions import fetch_positions
+    from condor.open_positions import (
+        attach_rules,
+        blank_rules,
+        perp_rows,
+        spot_rows,
+    )
+
+    cm = get_config_manager()
+    try:
+        client = await cm.get_client(name)
+    except Exception as exc:
+        logger.exception("No API client for open positions on %s", name)
+        raise upstream_error("Failed to reach the trading API", exc) from exc
+
+    errors: list[str] = []
+
+    async def load_perps():
+        try:
+            return perp_rows(await fetch_positions(client, strict=True))
+        except Exception as exc:
+            logger.warning("Perpetual positions failed on %s: %s", name, exc)
+            errors.append("Perpetual positions could not be read.")
+            return []
+
+    async def load_spot():
+        try:
+            if refresh:
+                from condor.fetchers.portfolio import fetch_portfolio_refreshed
+
+                state = await fetch_portfolio_refreshed(client)
+                get_server_data_service().put(name, ServerDataType.PORTFOLIO, state)
+            else:
+                state = await get_server_data_service().get_or_fetch(
+                    name, ServerDataType.PORTFOLIO
+                )
+        except Exception as exc:
+            logger.warning("Spot holdings failed on %s: %s", name, exc)
+            errors.append("Spot holdings could not be read.")
+            return []
+        if state is None:
+            errors.append("Spot holdings could not be read.")
+            return []
+        state, _unified = dedupe_unified_accounts(state)
+        return spot_rows(state)
+
+    perps, spots = await asyncio.gather(load_perps(), load_spot())
+    rows = perps + spots
+    rules = await _rules_map(name, {str(row["connector"]) for row in rows})
+    for row in rows:
+        book = rules.get(str(row["connector"]))
+        if isinstance(book, dict):
+            attach_rules(row, book)
+        else:
+            blank_rules(row)
+    try:
+        await _mark_prices(client, rows)
+    except Exception as exc:
+        logger.warning("Mark prices failed on %s: %s", name, exc)
+    return {"positions": rows, "errors": errors}
+
+
+@router.post("/servers/{name}/positions/close")
+async def close_position(
+    name: str,
+    body: ClosePositionBody,
+    user: WebUser = Depends(require_server_access),
+):
+    """Close part or all of one position with a limit or market order.
+
+    The size is checked against a fresh read of the book, then the order goes
+    out through the same guarded place path the trade screen uses. A long or
+    a spot holding is a sell. A short is a buy, reduce-only, position action
+    CLOSE.
+    """
+    from condor.fetchers._identifiers import IdentifierError, validate_identifier
+    from condor.fetchers.portfolio import dedupe_unified_accounts
+    from condor.fetchers.positions import fetch_positions
+    from condor.open_positions import (
+        capped_amount,
+        close_trade,
+        find_open,
+        market_supported,
+        validate_close,
+    )
+    from handlers.cex.trade import parsed_position_mode, place_guarded_order
+    from mcp_servers.hummingbot_api.hummingbot_client import trading_rules_cache
+    from mcp_servers.hummingbot_api.tools.executor_create import (
+        trading_rule_violation,
+    )
+
+    for value, kind in (
+        (body.account, "account name"),
+        (body.connector, "connector name"),
+        (body.trading_pair, "trading pair"),
+    ):
+        try:
+            validate_identifier(value, kind)
+        except IdentifierError as exc:
+            raise HTTPException(status_code=400, detail=_client_error(exc)) from exc
+
+    cm = get_config_manager()
+    try:
+        client = await cm.get_client(name)
+    except Exception as exc:
+        logger.exception("No API client for close on %s", name)
+        raise upstream_error("Failed to reach the trading API", exc) from exc
+
+    try:
+        if body.kind == "perpetual":
+            raw = await fetch_positions(
+                client, connector_name=body.connector, strict=True
+            )
+            live = find_open(
+                "perpetual",
+                raw,
+                account=body.account,
+                connector=body.connector,
+                trading_pair=body.trading_pair,
+                side=body.side,
+            )
+        else:
+            from condor.fetchers.portfolio import fetch_portfolio_refreshed
+
+            state = await fetch_portfolio_refreshed(client)
+            state, _unified = dedupe_unified_accounts(state)
+            live = find_open(
+                "spot",
+                state,
+                account=body.account,
+                connector=body.connector,
+                trading_pair=body.trading_pair,
+                side="HOLD",
+            )
+    except Exception as exc:
+        logger.warning("Close refused, book unread on %s: %s", name, exc)
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot read the open position, so the order was not sent.",
+        ) from exc
+
+    if live is None:
+        raise HTTPException(status_code=400, detail="No open position to close.")
+
+    side = str(live["side"])
+    rule = await trading_rules_cache.get(client, body.connector, body.trading_pair)
+    market_ok = market_supported(body.connector, rule)
+    problem = validate_close(
+        kind=body.kind,
+        side=side,
+        amount=body.amount,
+        order_type=body.order_type,
+        price=body.price,
+        closable=float(live["closable"]),
+        quote=str(live.get("quote") or ""),
+        rule=rule,
+        mark=live.get("mark_price"),
+        market_ok=market_ok,
+    )
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+    amount = capped_amount(body.amount, float(live["closable"]))
+    limit_price = body.price if body.order_type == "LIMIT" else None
+    check_price = limit_price if limit_price is not None else live.get("mark_price")
+    violation = await trading_rule_violation(
+        client,
+        "order_executor",
+        {
+            "connector_name": body.connector,
+            "trading_pair": body.trading_pair,
+            "amount": amount,
+            "price": check_price,
+        },
+    )
+    if violation:
+        raise HTTPException(status_code=400, detail=violation)
+
+    mode = ""
+    if body.kind == "perpetual":
+        try:
+            mode_result = await client.trading.get_position_mode(
+                account_name=body.account, connector_name=body.connector
+            )
+            mode = parsed_position_mode(mode_result)
+        except Exception as exc:
+            logger.warning("Position mode unread on %s: %s", body.connector, exc)
+            mode = ""
+        if mode not in ("HEDGE", "ONEWAY"):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot read the account position mode, so the order was not sent.",
+            )
+
+    trade = close_trade(body.kind, side)
+    if trade not in ("BUY", "SELL"):
+        raise HTTPException(
+            status_code=400,
+            detail="The close side could not be decided, so the order was not sent.",
+        )
+
+    try:
+        result = await place_guarded_order(
+            client,
+            body.account,
+            body.connector,
+            body.trading_pair,
+            side if body.kind == "perpetual" else trade,
+            amount,
+            body.order_type,
+            limit_price,
+            "CLOSE" if body.kind == "perpetual" else "OPEN",
+            mode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=_client_error(exc)) from exc
+    except Exception as exc:
+        logger.exception("Close order failed on %s", name)
+        raise upstream_error("Failed to place the close order", exc) from exc
+
+    if isinstance(result, dict) and str(result.get("status") or "").lower() in (
+        "error",
+        "failed",
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=_client_error(Exception(str(result.get("message") or "rejected"))),
+        )
+
+    record_ui_deed(
+        user,
+        verb="close_position",
+        summary=(
+            f"Close {body.trading_pair} on {body.connector} " f"{trade} {amount:g}"
+        ),
+    )
+    get_server_data_service().invalidate(
+        name,
+        ServerDataType.PORTFOLIO,
+        ServerDataType.POSITIONS,
+        ServerDataType.ACTIVE_ORDERS,
+    )
+    return {
+        "status": "ok",
+        "order_id": _order_id(result),
+        "trade_type": trade,
+        "amount": amount,
+        "price": limit_price,
+        "order_type": body.order_type,
+        "trading_pair": body.trading_pair,
+        "connector": body.connector,
+        "account": body.account,
     }

@@ -162,6 +162,7 @@ describe("describePage", () => {
   it.each([
     ["/", "Agents & chat"],
     ["/portfolio", "Portfolio"],
+    ["/positions", "Portfolio"],
     ["/bots", "Bots & controllers"],
     ["/bots/hummingbot-1", "Bots & controllers"],
     ["/trade", "Trading & executors"],

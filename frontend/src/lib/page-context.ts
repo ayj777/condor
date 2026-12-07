@@ -69,6 +69,8 @@ export function describePage(pathname: string, search = ""): PageContext {
       return of(`Agent detail ("${second}")`, "Agents & chat");
     case "portfolio":
       return of(withTab("Portfolio"), "Portfolio");
+    case "positions":
+      return of("Open positions", "Portfolio");
     case "bots":
       return second
         ? of(`Bot detail ("${second}")`, "Bots & controllers")
