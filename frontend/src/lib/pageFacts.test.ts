@@ -57,6 +57,7 @@ describe("routeFacts", () => {
 
   it("labels every plain page", () => {
     expect(routeFacts("/portfolio", "")?.label).toBe("Portfolio");
+    expect(routeFacts("/positions", "")?.label).toBe("Positions");
     expect(routeFacts("/bots", "")?.label).toBe("Bots");
     expect(routeFacts("/trade", "")?.label).toBe("Trade");
     expect(routeFacts("/dex", "")?.label).toBe("DEX pools");

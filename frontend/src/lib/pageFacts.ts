@@ -533,6 +533,10 @@ const ROUTES: {
   onScreen?: Reader;
 }[] = [
   {
+    pattern: /^\/positions$/,
+    facts: () => ({ label: "Positions" }),
+  },
+  {
     pattern: /^\/portfolio$/,
     facts: () => ({ label: "Portfolio" }),
     onScreen: (_p, tab, qc) => {

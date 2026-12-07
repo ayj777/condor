@@ -20,6 +20,7 @@ import { Dex } from "@/pages/Dex";
 import { DexPool } from "@/pages/DexPool";
 import { Login } from "@/pages/Login";
 import { Portfolio } from "@/pages/Portfolio";
+import { Positions } from "@/pages/Positions";
 import { Routines } from "@/pages/Routines";
 import { Settings } from "@/pages/Settings";
 
@@ -101,6 +102,7 @@ export default function App() {
                     again is setting the same three. */}
                 <Route path="/floor" element={<Navigate to="/bots" replace />} />
                 <Route path="/portfolio" element={<Portfolio />} />
+                <Route path="/positions" element={<Positions />} />
                 <Route path="/bots" element={<Bots />} />
                 <Route path="/bots/:id" element={<BotDetail />} />
                 <Route path="/trade" element={<CreateExecutor />} />
