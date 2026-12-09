@@ -1102,6 +1102,45 @@ def test_a_hedge_stop_closes_only_the_filled_side(monkeypatch):
     assert "60770" not in caught.value.detail
     assert stopped == []
 
+    stopped.clear()
+    client.executors = _Executors(100, "BUY")
+    client.trading = _Trading(
+        [
+            {
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "AIOT-USDT",
+                "side": "BOTH",
+                "amount": 500,
+            }
+        ]
+    )
+    with pytest.raises(HTTPException) as one_way:
+        asyncio.run(
+            stop_executor_endpoint(
+                name="srv", executor_id="ex-long", keep_position=False, user=_USER
+            )
+        )
+    assert one_way.value.status_code == 400
+    assert "500" in one_way.value.detail
+    assert stopped == []
+
+    client.trading = _Trading(
+        [
+            {
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "AIOT-USDT",
+                "side": "BOTH",
+                "amount": -500,
+            }
+        ]
+    )
+    asyncio.run(
+        stop_executor_endpoint(
+            name="srv", executor_id="ex-long", keep_position=False, user=_USER
+        )
+    )
+    assert stopped == [("ex-long", False)]
+
 
 def test_leverage_names_the_side_when_both_books_are_open():
     from condor.fetchers.account_settings import confirm_leverage

@@ -156,7 +156,18 @@ def rows_for_pane(tracked: list[dict], venue_rows: list[dict]) -> list[dict]:
 
 def _normalize_position(pos: dict, source: str, source_name: str) -> dict:
     """Normalize a position dict to a common shape with source info."""
+    from condor.open_positions import one_way_side
+
     amount = _first_number(pos.get("net_amount_base"), pos.get("amount"))
+    raw_side = pos.get("position_side") or pos.get("side")
+    side = _side_label(raw_side)
+    # BOTH, or no side, is one-way. The sign of the size is the side, and
+    # the stored size is absolute. A named hedge side is left as it arrived.
+    if side in ("", "BOTH"):
+        inferred = one_way_side(raw_side, amount)
+        if inferred:
+            side = inferred
+            amount = abs(amount)
     entry_price = _first_number(pos.get("buy_breakeven_price"), pos.get("entry_price"))
     mark = _optional_number(pos.get("current_price"))
     price_for_notional = mark if mark is not None and mark > 0 else entry_price
@@ -175,7 +186,7 @@ def _normalize_position(pos: dict, source: str, source_name: str) -> dict:
     return {
         "connector_name": pos.get("connector_name") or pos.get("connector") or "",
         "trading_pair": _market_pair(pos.get("trading_pair") or pos.get("symbol")),
-        "position_side": _side_label(pos.get("position_side") or pos.get("side")),
+        "position_side": side,
         "amount": amount,
         "entry_price": entry_price,
         "notional_value": notional_value,

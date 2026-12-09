@@ -113,6 +113,209 @@ def test_perp_rows_keep_side_size_entry_mark_pnl_and_leverage():
     assert row["account"] == "master_account"
 
 
+def test_one_way_rows_take_side_from_the_signed_amount():
+    raw = [
+        {
+            "account_name": "master_account",
+            "connector_name": "binance_perpetual",
+            "trading_pair": "APE-USDT",
+            "side": "BOTH",
+            "amount": 165460.0,
+            "entry_price": 0.0604338631692,
+            "unrealized_pnl": -2934.79,
+            "leverage": 5.0,
+        },
+        {
+            "account_name": "master_account",
+            "connector_name": "binance_perpetual",
+            "trading_pair": "BTC-USDT",
+            "side": "PositionSide.BOTH",
+            "amount": -0.4,
+            "entry_price": 90000,
+        },
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "ETH-USDT",
+            "amount": 1.5,
+        },
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "SOL-USDT",
+            "position_side": "BOTH",
+            "net_amount_base": -3,
+        },
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "XRP-USDT",
+            "side": "BOTH",
+            "amount": 0,
+        },
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "DOGE-USDT",
+            "side": "FLAT",
+            "amount": 8,
+        },
+        {
+            "account_name": "master_account",
+            "connector_name": "mexc_perpetual",
+            "trading_pair": "AIOT-USDT",
+            "side": "LONG",
+            "amount": 30,
+        },
+        {
+            "account_name": "master_account",
+            "connector_name": "mexc_perpetual",
+            "trading_pair": "WIF-USDT",
+            "side": "SHORT",
+            "amount": -12,
+        },
+    ]
+    rows = perp_rows(raw)
+    by_pair = {row["trading_pair"]: row for row in rows}
+    assert set(by_pair) == {
+        "APE-USDT",
+        "BTC-USDT",
+        "ETH-USDT",
+        "SOL-USDT",
+        "AIOT-USDT",
+        "WIF-USDT",
+    }
+    ape = by_pair["APE-USDT"]
+    assert ape["side"] == "LONG"
+    assert ape["amount"] == 165460.0
+    assert ape["closable"] == 165460.0
+    assert ape["entry_price"] == pytest.approx(0.0604338631692)
+    assert ape["unrealized_pnl"] == pytest.approx(-2934.79)
+    assert ape["leverage"] == 5
+    assert by_pair["BTC-USDT"]["side"] == "SHORT"
+    assert by_pair["BTC-USDT"]["amount"] == 0.4
+    assert by_pair["ETH-USDT"]["side"] == "LONG"
+    assert by_pair["ETH-USDT"]["amount"] == 1.5
+    assert by_pair["SOL-USDT"]["side"] == "SHORT"
+    assert by_pair["SOL-USDT"]["amount"] == 3
+    assert by_pair["AIOT-USDT"]["side"] == "LONG"
+    assert by_pair["AIOT-USDT"]["amount"] == 30
+    assert by_pair["WIF-USDT"]["side"] == "SHORT"
+    assert by_pair["WIF-USDT"]["amount"] == 12
+
+    found = find_open(
+        "perpetual",
+        raw,
+        account="master_account",
+        connector="binance_perpetual",
+        trading_pair="APE-USDT",
+        side="LONG",
+    )
+    assert found is not None and found["amount"] == 165460.0
+    assert (
+        find_open(
+            "perpetual",
+            raw,
+            account="master_account",
+            connector="binance_perpetual",
+            trading_pair="APE-USDT",
+            side="SHORT",
+        )
+        is None
+    )
+    short = find_open(
+        "perpetual",
+        raw,
+        account="master_account",
+        connector="binance_perpetual",
+        trading_pair="BTC-USDT",
+        side="SHORT",
+    )
+    assert short is not None and short["amount"] == 0.4
+
+
+def test_consolidated_one_way_rows_use_the_signed_amount():
+    from condor.web.routes.positions import merge_venue_positions
+
+    rows = merge_venue_positions(
+        [],
+        [
+            {
+                "connector_name": "binance_perpetual",
+                "trading_pair": "APE-USDT",
+                "side": "BOTH",
+                "amount": 10,
+            },
+            {
+                "connector_name": "binance_perpetual",
+                "trading_pair": "BTC-USDT",
+                "side": "BOTH",
+                "amount": -2,
+            },
+            {
+                "connector_name": "binance_perpetual",
+                "trading_pair": "ETH-USDT",
+                "amount": -1.25,
+            },
+            {
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "AIOT-USDT",
+                "side": "SHORT",
+                "amount": 4,
+            },
+            {
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "WIF-USDT",
+                "side": "LONG",
+                "amount": -5,
+            },
+        ],
+    )
+    by_pair = {row["trading_pair"]: row for row in rows}
+    assert by_pair["APE-USDT"]["position_side"] == "LONG"
+    assert by_pair["APE-USDT"]["amount"] == 10
+    assert by_pair["BTC-USDT"]["position_side"] == "SHORT"
+    assert by_pair["BTC-USDT"]["amount"] == 2
+    assert by_pair["ETH-USDT"]["position_side"] == "SHORT"
+    assert by_pair["ETH-USDT"]["amount"] == 1.25
+    assert by_pair["AIOT-USDT"]["position_side"] == "SHORT"
+    assert by_pair["AIOT-USDT"]["amount"] == 4
+    assert by_pair["WIF-USDT"]["position_side"] == "LONG"
+    assert by_pair["WIF-USDT"]["amount"] == -5
+
+
+def test_a_one_way_row_matches_leverage_on_its_signed_side():
+    from condor.fetchers.account_settings import _match_row
+
+    rows = [
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "APE-USDT",
+            "side": "BOTH",
+            "amount": 165460.0,
+            "leverage": 5,
+        },
+        {
+            "connector_name": "binance_perpetual",
+            "trading_pair": "BTC-USDT",
+            "side": "BOTH",
+            "amount": -0.4,
+            "leverage": 3,
+        },
+        {
+            "connector_name": "mexc_perpetual",
+            "trading_pair": "AIOT-USDT",
+            "side": "LONG",
+            "amount": 30,
+            "leverage": 2,
+        },
+    ]
+    long = _match_row(rows, "APE-USDT", "LONG")
+    assert long is not None and long["leverage"] == 5
+    assert _match_row(rows, "APE-USDT", "SHORT") is None
+    short = _match_row(rows, "BTC-USDT", "SHORT")
+    assert short is not None and short["leverage"] == 3
+    hedge = _match_row(rows, "AIOT-USDT", "LONG")
+    assert hedge is not None and hedge["amount"] == 30
+    assert _match_row(rows, "AIOT-USDT", "SHORT") is None
+
+
 def test_find_open_does_not_cross_accounts_or_sides():
     raw = [
         {
@@ -347,6 +550,93 @@ def test_a_long_close_sells_reduce_only_and_a_short_close_buys(monkeypatch):
     assert trading.posts[-1]["json"]["trade_type"] == "BUY"
     assert trading.posts[-1]["json"]["position_side"] == "SHORT"
     assert trading.posts[-1]["json"]["position_action"] == "CLOSE"
+
+
+def test_a_one_way_close_sells_a_long_and_buys_a_short(monkeypatch):
+    long_book = [
+        {
+            "account_name": "master_account",
+            "connector_name": "binance_perpetual",
+            "trading_pair": "APE-USDT",
+            "side": "BOTH",
+            "amount": 165460.0,
+            "current_price": 0.05,
+            "leverage": 5,
+        }
+    ]
+    trading = _Trading(long_book, mode="ONEWAY")
+    sent = _run_close(
+        monkeypatch,
+        _Client(trading),
+        _body(
+            connector="binance_perpetual",
+            trading_pair="APE-USDT",
+            side="LONG",
+            amount=10,
+            price=0.05,
+        ),
+    )
+    assert sent["trade_type"] == "SELL"
+    body = trading.posts[0]["json"]
+    assert body["trade_type"] == "SELL"
+    assert body["position_action"] == "CLOSE"
+    assert body["position_side"] == "LONG"
+    assert body["reduce_only"] is True
+    assert body["amount"] == 10
+
+    short_book = [
+        {
+            "account_name": "master_account",
+            "connector_name": "binance_perpetual",
+            "trading_pair": "BTC-USDT",
+            "side": "BOTH",
+            "amount": -0.4,
+            "current_price": 90000,
+        }
+    ]
+    trading = _Trading(short_book, mode="ONEWAY")
+    _run_close(
+        monkeypatch,
+        _Client(trading),
+        _body(
+            connector="binance_perpetual",
+            trading_pair="BTC-USDT",
+            side="SHORT",
+            amount=0.1,
+            price=90000,
+        ),
+    )
+    closed = trading.posts[-1]["json"]
+    assert closed["trade_type"] == "BUY"
+    assert closed["position_side"] == "SHORT"
+    assert closed["position_action"] == "CLOSE"
+    assert closed["reduce_only"] is True
+    assert closed["amount"] == 0.1
+
+    missing = [
+        {
+            "account_name": "master_account",
+            "connector_name": "binance_perpetual",
+            "trading_pair": "ETH-USDT",
+            "amount": -2,
+            "current_price": 3000,
+        }
+    ]
+    trading = _Trading(missing, mode="ONEWAY")
+    _run_close(
+        monkeypatch,
+        _Client(trading),
+        _body(
+            connector="binance_perpetual",
+            trading_pair="ETH-USDT",
+            side="SHORT",
+            amount=1,
+            price=3000,
+        ),
+    )
+    assert trading.posts[-1]["json"]["trade_type"] == "BUY"
+    assert trading.posts[-1]["json"]["position_side"] == "SHORT"
+    assert trading.posts[-1]["json"]["reduce_only"] is True
 
 
 def test_a_spot_close_sells_and_does_not_use_position_close(monkeypatch):

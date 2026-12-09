@@ -729,6 +729,8 @@ async def _refuse_oversized_close(client, executor_id: str) -> None:
             status_code=400,
             detail="Cannot read the exchange position, so the stop will not close it.",
         ) from exc
+    from condor.open_positions import one_way_side
+
     want = pair.replace("_", "-").upper()
     side = executor_book_side(executor)
     venue = 0.0
@@ -738,14 +740,15 @@ async def _refuse_oversized_close(client, executor_id: str) -> None:
         row_pair = str(row.get("trading_pair") or "").replace("_", "-").upper()
         if want and row_pair != want:
             continue
-        row_side = _row_side(row.get("position_side") or row.get("side"))
+        raw_side = row.get("position_side") or row.get("side")
+        try:
+            signed = float(row.get("amount") or 0)
+        except (TypeError, ValueError):
+            signed = 0.0
+        row_side = _row_side(raw_side) or one_way_side(raw_side, signed)
         if side and row_side != side:
             continue
-        try:
-            amount = abs(float(row.get("amount") or 0))
-        except (TypeError, ValueError):
-            amount = 0.0
-        venue = max(venue, amount)
+        venue = max(venue, abs(signed))
     if venue > filled + 1e-9:
         which = f" of the {side.lower()}" if side else ""
         raise HTTPException(

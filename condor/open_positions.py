@@ -97,6 +97,27 @@ def side_label(raw: object) -> str:
     return ""
 
 
+def one_way_side(raw: object, amount: float) -> str:
+    """LONG or SHORT from a signed one-way size. Empty otherwise.
+
+    A hedge row already names LONG or SHORT, and that label wins. One-way
+    mode reports BOTH, or no side, and Binance signs the amount: positive
+    is long, negative is short.
+    """
+    if side_label(raw):
+        return ""
+    text = str(raw or "").strip()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text and text.upper() != "BOTH":
+        return ""
+    if amount > 0:
+        return "LONG"
+    if amount < 0:
+        return "SHORT"
+    return ""
+
+
 def on_increment(amount: float, step: float) -> bool:
     """True when ``amount`` is a whole number of ``step`` units.
 
@@ -286,7 +307,11 @@ def spot_rows(state: object) -> list[dict]:
 
 
 def perp_rows(raw_rows: object) -> list[dict]:
-    """Open perpetual positions. A flat row (zero size) is left out."""
+    """Open perpetual positions. A flat row (zero size) is left out.
+
+    A one-way row is side BOTH, or has no side. Its amount is signed, so
+    the row is shown as LONG or SHORT with the absolute size.
+    """
     if not isinstance(raw_rows, list):
         return []
     rows: list[dict] = []
@@ -299,10 +324,11 @@ def perp_rows(raw_rows: object) -> list[dict]:
             amount = _num(raw.get("amount"))
         if amount is None or amount == 0:
             continue
-        amount = abs(amount)
-        side = side_label(raw.get("position_side") or raw.get("side"))
+        raw_side = raw.get("position_side") or raw.get("side")
+        side = side_label(raw_side) or one_way_side(raw_side, amount)
         if side not in ("LONG", "SHORT"):
             continue
+        amount = abs(amount)
         connector = str(raw.get("connector_name") or raw.get("connector") or "")
         pair = market_pair(raw.get("trading_pair") or raw.get("symbol"))
         account = str(raw.get("account_name") or raw.get("account") or "")

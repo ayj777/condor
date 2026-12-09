@@ -195,18 +195,23 @@ def _trade_side(raw: object) -> str:
 
 
 def _book_amount(rows, trading_pair: str, want: str) -> float:
+    from condor.open_positions import one_way_side
+
     want_pair = str(trading_pair or "").replace("_", "-").upper()
     amount = 0.0
     for row in rows or []:
         row_pair = str(row.get("trading_pair") or "").replace("_", "-").upper()
         if want_pair and row_pair != want_pair:
             continue
-        if _trade_side(row.get("position_side") or row.get("side")) != want:
-            continue
         try:
-            size = abs(float(row.get("amount") or 0))
+            signed = float(row.get("amount") or 0)
         except (TypeError, ValueError):
             continue
+        raw_side = row.get("position_side") or row.get("side")
+        side = _trade_side(raw_side) or one_way_side(raw_side, signed)
+        if side != want:
+            continue
+        size = abs(signed)
         if size > amount:
             amount = size
     return amount
