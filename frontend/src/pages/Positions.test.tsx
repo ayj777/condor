@@ -11,7 +11,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ServerContext } from "@/hooks/useServer";
-import { api, type OpenPosition } from "@/lib/api";
+import { api, type AccountSummary, type OpenPosition } from "@/lib/api";
 
 import { Positions } from "./Positions";
 
@@ -95,8 +95,11 @@ async function flush() {
   }
 }
 
-async function render(positions: OpenPosition[] = [PERP, SHORT, SPOT]) {
-  getOpenPositions.mockResolvedValue({ positions, errors: [] });
+async function render(
+  positions: OpenPosition[] = [PERP, SHORT, SPOT],
+  summaries: AccountSummary[] = [],
+) {
+  getOpenPositions.mockResolvedValue({ positions, summaries, errors: [] });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
@@ -165,6 +168,36 @@ afterEach(() => {
 });
 
 describe("open positions", () => {
+  it("shows net balance and unrealized pnl for each venue", async () => {
+    await render(
+      [PERP],
+      [
+        {
+          account: "master_account",
+          connector: "binance_perpetual",
+          quote: "USDT",
+          net_balance: 15039.66,
+          unrealized_pnl: -6242.63,
+        },
+        {
+          account: "master_account",
+          connector: "mexc_perpetual",
+          quote: "USDT",
+          net_balance: null,
+          unrealized_pnl: 12.5,
+        },
+      ],
+    );
+    const cards = [...container.querySelectorAll("[data-account-summary]")];
+    expect(cards).toHaveLength(2);
+    expect(cards[0].textContent).toContain("Wallet plus unrealized PnL");
+    expect(cards[0].textContent).toContain("15,039.66");
+    expect(cards[0].textContent).toContain("-6,242.63");
+    expect(cards[1].textContent).toContain("n/a");
+    expect(cards[1].textContent).toContain("12.5");
+    expect(cards[1].getAttribute("data-connector")).toBe("mexc_perpetual");
+  });
+
   it("lists perpetual and spot rows with account, connector and pair", async () => {
     await render();
     const text = container.textContent || "";

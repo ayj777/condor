@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from condor.open_positions import (
+    account_summaries,
     find_open,
     floor_to_step,
     perp_rows,
@@ -458,11 +459,21 @@ class _Connectors:
 
 
 class _Portfolio:
-    def __init__(self, state):
+    def __init__(self, state, fail=()):
         self.state = state
+        self.fail = set(fail)
 
-    async def get_state(self, refresh=False):
-        del refresh
+    async def get_state(
+        self,
+        refresh=False,
+        account_names=None,
+        connector_names=None,
+        **_kwargs,
+    ):
+        del refresh, account_names, _kwargs
+        name = (connector_names or [None])[0]
+        if name in self.fail:
+            raise RuntimeError("602")
         return self.state
 
 
@@ -754,6 +765,95 @@ class _SDS:
         del args, kwargs
 
 
+def test_net_balance_is_wallet_plus_unrealized_pnl():
+    rows = perp_rows(
+        [
+            {
+                "account_name": "master_account",
+                "connector_name": "binance_perpetual",
+                "trading_pair": "APE-USDT",
+                "side": "BOTH",
+                "amount": 165460.0,
+                "unrealized_pnl": -2934.79,
+            },
+            {
+                "account_name": "master_account",
+                "connector_name": "binance_perpetual",
+                "trading_pair": "BTC-USDT",
+                "side": "BOTH",
+                "amount": -0.4,
+                "unrealized_pnl": -3307.84,
+            },
+            {
+                "account_name": "master_account",
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "AIOT-USDT",
+                "side": "LONG",
+                "amount": 30,
+                "unrealized_pnl": 12.5,
+            },
+            {
+                "account_name": "master_account",
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "ETH-USDT",
+                "side": "SHORT",
+                "amount": 1,
+                "unrealized_pnl": -2.5,
+            },
+        ]
+    )
+    state = {
+        "master_account": {
+            "binance_perpetual": [
+                {
+                    "token": "USDT",
+                    "units": 21282.29,
+                    "available_units": 3925.51,
+                    "value": 21282.29,
+                }
+            ],
+            "mexc_perpetual": "602",
+        }
+    }
+    summaries = {row["connector"]: row for row in account_summaries(state, rows)}
+    binance = summaries["binance_perpetual"]
+    assert binance["quote"] == "USDT"
+    assert binance["unrealized_pnl"] == pytest.approx(-6242.63)
+    assert binance["net_balance"] == pytest.approx(21282.29 - 6242.63)
+    mexc = summaries["mexc_perpetual"]
+    assert mexc["unrealized_pnl"] == pytest.approx(10)
+    assert mexc["net_balance"] is None
+
+
+def test_an_explicit_equity_is_the_net_balance():
+    rows = [
+        {
+            "kind": "perpetual",
+            "account": "master_account",
+            "connector": "binance_perpetual",
+            "trading_pair": "BTC-USDT",
+            "quote": "USDT",
+            "unrealized_pnl": -15,
+        }
+    ]
+    state = {
+        "master_account": {
+            "binance_perpetual": [
+                {
+                    "token": "USDT",
+                    "units": 100,
+                    "value": 100,
+                    "equity": 90,
+                    "unrealized_pnl": -20,
+                }
+            ]
+        }
+    }
+    summary = account_summaries(state, rows)[0]
+    assert summary["unrealized_pnl"] == -20
+    assert summary["net_balance"] == 90
+
+
 def test_the_list_returns_perp_and_spot_together(monkeypatch):
     trading = _Trading(
         [
@@ -792,3 +892,56 @@ def test_the_list_returns_perp_and_spot_together(monkeypatch):
     sol = next(row for row in by_kind["spot"] if row["trading_pair"] == "SOL-USDT")
     assert sol["market_ok"] is False
     assert sol["entry_price"] == 120
+    assert result["summaries"][0]["connector"] == "mexc_perpetual"
+    assert result["summaries"][0]["unrealized_pnl"] == 200
+    assert result["summaries"][0]["net_balance"] == 300
+
+
+def test_a_failed_venue_balance_does_not_drop_the_other(monkeypatch):
+    trading = _Trading(
+        [
+            {
+                "account_name": "master_account",
+                "connector_name": "binance_perpetual",
+                "trading_pair": "APE-USDT",
+                "side": "BOTH",
+                "amount": 10,
+                "unrealized_pnl": -6242.63,
+            },
+            {
+                "account_name": "master_account",
+                "connector_name": "mexc_perpetual",
+                "trading_pair": "AIOT-USDT",
+                "side": "LONG",
+                "amount": 30,
+                "unrealized_pnl": 12.5,
+            },
+        ]
+    )
+    state = {
+        "master_account": {
+            "binance_perpetual": [
+                {"token": "USDT", "units": 21282.29, "value": 21282.29}
+            ]
+        }
+    }
+    client = _Client(trading, portfolio=_Portfolio(state, fail={"mexc_perpetual"}))
+    monkeypatch.setattr(
+        "condor.web.routes.positions.get_config_manager", lambda: _CM(client)
+    )
+    monkeypatch.setattr(
+        "condor.web.routes.positions.get_server_data_service",
+        lambda: _SDS(state),
+    )
+    result = asyncio.run(get_open_positions("srv", False, _USER))
+    assert len(result["positions"]) == 2
+    by_connector = {row["connector"]: row for row in result["summaries"]}
+    assert by_connector["binance_perpetual"]["net_balance"] == pytest.approx(
+        21282.29 - 6242.63
+    )
+    assert by_connector["binance_perpetual"]["unrealized_pnl"] == pytest.approx(
+        -6242.63
+    )
+    assert by_connector["mexc_perpetual"]["unrealized_pnl"] == 12.5
+    assert by_connector["mexc_perpetual"]["net_balance"] is None
+    assert result["errors"] == ["mexc_perpetual balances could not be read."]

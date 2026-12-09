@@ -510,6 +510,52 @@ async def _rules_map(name: str, connectors: set[str]) -> dict[str, object]:
     return dict(pairs)
 
 
+async def _balances_for_positions(
+    client, state, perps, refresh: bool, errors: list[str]
+):
+    """Fill a missing connector book without dropping the ones that loaded.
+
+    One venue can reject its balance read (a bad futures key) while another
+    is fine. The failed venue is named and the rest of the page stays.
+    """
+    from condor.open_positions import connector_balances
+
+    seen: set[tuple[str, str]] = set()
+    for row in perps:
+        key = (str(row.get("account") or ""), str(row.get("connector") or ""))
+        if not key[0] or not key[1] or key in seen:
+            continue
+        seen.add(key)
+        if connector_balances(state, *key) is not None:
+            continue
+        portfolio = getattr(client, "portfolio", None)
+        method = getattr(portfolio, "get_state", None)
+        if method is None:
+            errors.append(f"{key[1]} balances could not be read.")
+            continue
+        try:
+            fresh = await method(
+                account_names=[key[0]],
+                connector_names=[key[1]],
+                skip_gateway=True,
+                refresh=refresh,
+            )
+        except Exception as exc:
+            logger.warning("Balances failed for %s: %s", key[1], exc)
+            errors.append(f"{key[1]} balances could not be read.")
+            continue
+        found = connector_balances(fresh, *key)
+        if found is None:
+            continue
+        base = dict(state) if isinstance(state, dict) else {}
+        account_data = base.get(key[0])
+        copied = dict(account_data) if isinstance(account_data, dict) else {}
+        copied[key[1]] = found
+        base[key[0]] = copied
+        state = base
+    return state
+
+
 @router.get("/servers/{name}/open-positions")
 async def get_open_positions(
     name: str,
@@ -519,12 +565,15 @@ async def get_open_positions(
     """Perpetual positions and spot holdings on this server.
 
     A perpetual row is the exchange book (``trading.get_positions``). A spot
-    row is a non-quote balance. ``refresh`` bypasses the portfolio cache.
+    row is a non-quote balance. Each perpetual account also reports its net
+    balance (quote wallet plus unrealized PnL) and that unrealized PnL.
+    ``refresh`` bypasses the portfolio cache.
     """
     del user
     from condor.fetchers.portfolio import dedupe_unified_accounts
     from condor.fetchers.positions import fetch_positions
     from condor.open_positions import (
+        account_summaries,
         attach_rules,
         blank_rules,
         perp_rows,
@@ -548,7 +597,7 @@ async def get_open_positions(
             errors.append("Perpetual positions could not be read.")
             return []
 
-    async def load_spot():
+    async def load_portfolio():
         try:
             if refresh:
                 from condor.fetchers.portfolio import fetch_portfolio_refreshed
@@ -562,14 +611,17 @@ async def get_open_positions(
         except Exception as exc:
             logger.warning("Spot holdings failed on %s: %s", name, exc)
             errors.append("Spot holdings could not be read.")
-            return []
+            return None
         if state is None:
             errors.append("Spot holdings could not be read.")
-            return []
+            return None
         state, _unified = dedupe_unified_accounts(state)
-        return spot_rows(state)
+        return state
 
-    perps, spots = await asyncio.gather(load_perps(), load_spot())
+    portfolio, perps = await asyncio.gather(load_portfolio(), load_perps())
+    spots = spot_rows(portfolio) if portfolio is not None else []
+    portfolio = await _balances_for_positions(client, portfolio, perps, refresh, errors)
+    summaries = account_summaries(portfolio, perps)
     rows = perps + spots
     rules = await _rules_map(name, {str(row["connector"]) for row in rows})
     for row in rows:
@@ -582,7 +634,7 @@ async def get_open_positions(
         await _mark_prices(client, rows)
     except Exception as exc:
         logger.warning("Mark prices failed on %s: %s", name, exc)
-    return {"positions": rows, "errors": errors}
+    return {"positions": rows, "summaries": summaries, "errors": errors}
 
 
 @router.post("/servers/{name}/positions/close")
