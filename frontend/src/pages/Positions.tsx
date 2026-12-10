@@ -7,6 +7,7 @@ import { useEscapeKey } from "@/hooks/useEscapeKey";
 import { useServer } from "@/hooks/useServer";
 import {
   api,
+  type AccountSummary,
   type ClosePositionResult,
   type OpenPosition,
 } from "@/lib/api";
@@ -127,6 +128,56 @@ function SideBadge({ side }: { side: string }) {
     <span className="rounded px-1.5 py-0.5 text-[10px] font-bold" style={{ color, backgroundColor: bg }}>
       {long ? "LONG" : "SHORT"}
     </span>
+  );
+}
+
+function AccountSummaries({ rows }: { rows: AccountSummary[] }) {
+  if (!rows.length) return null;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      {rows.map((row) => {
+        const pnl = row.unrealized_pnl;
+        return (
+          <div
+            key={`${row.account}-${row.connector}-${row.quote}`}
+            data-account-summary
+            data-connector={row.connector}
+            className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3"
+          >
+            <div className="text-sm font-medium">{row.connector}</div>
+            <div className="text-xs text-[var(--color-text-muted)]">{row.account}</div>
+            <div className="mt-2 flex items-baseline justify-between gap-3">
+              <div>
+                <div className="text-[11px] uppercase tracking-wider text-[var(--color-text-muted)]">
+                  Net balance
+                </div>
+                <div className="text-[10px] text-[var(--color-text-muted)]">
+                  Wallet plus unrealized PnL
+                </div>
+              </div>
+              <div className="font-mono tabular-nums" data-net-balance>
+                {formatCell(row.net_balance, row.quote)}
+              </div>
+            </div>
+            <div className="mt-2 flex items-baseline justify-between gap-3">
+              <div className="text-[11px] uppercase tracking-wider text-[var(--color-text-muted)]">
+                uPnL
+              </div>
+              <div
+                className="font-mono tabular-nums"
+                data-upnl
+                style={{
+                  color:
+                    pnl == null ? undefined : pnl >= 0 ? "var(--color-green)" : "var(--color-red)",
+                }}
+              >
+                {formatCell(pnl, row.quote)}
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -550,6 +601,8 @@ export function Positions() {
           {line}
         </p>
       ))}
+
+      <AccountSummaries rows={data?.summaries ?? []} />
 
       {isLoading && !data ? (
         <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] p-4 space-y-3">

@@ -336,8 +336,11 @@ def _match_row(rows: list[dict], pair: str, side: object) -> Optional[dict]:
     """The open row on the side the user requested.
 
     A lone long is not a short. When the request does not name LONG or
-    SHORT, no row is used.
+    SHORT, no row is used. A one-way BOTH row takes its side from the
+    sign of the size.
     """
+    from condor.open_positions import one_way_side
+
     want = _pair(pair)
     want_side = _requested_side(side)
     if want_side is None:
@@ -352,7 +355,11 @@ def _match_row(rows: list[dict], pair: str, side: object) -> Optional[dict]:
             amount = _optional_float(row.get("net_amount_base"))
         if not amount:
             continue
-        if _side_key(row.get("position_side") or row.get("side")) != want_side:
+        raw_side = row.get("position_side") or row.get("side")
+        row_side = _side_key(raw_side)
+        if row_side not in ("LONG", "SHORT"):
+            row_side = one_way_side(raw_side, amount)
+        if row_side != want_side:
             continue
         sided.append(row)
     if sided:

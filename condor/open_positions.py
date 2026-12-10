@@ -97,6 +97,27 @@ def side_label(raw: object) -> str:
     return ""
 
 
+def one_way_side(raw: object, amount: float) -> str:
+    """LONG or SHORT from a signed one-way size. Empty otherwise.
+
+    A hedge row already names LONG or SHORT, and that label wins. One-way
+    mode reports BOTH, or no side, and Binance signs the amount: positive
+    is long, negative is short.
+    """
+    if side_label(raw):
+        return ""
+    text = str(raw or "").strip()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    if text and text.upper() != "BOTH":
+        return ""
+    if amount > 0:
+        return "LONG"
+    if amount < 0:
+        return "SHORT"
+    return ""
+
+
 def on_increment(amount: float, step: float) -> bool:
     """True when ``amount`` is a whole number of ``step`` units.
 
@@ -286,7 +307,11 @@ def spot_rows(state: object) -> list[dict]:
 
 
 def perp_rows(raw_rows: object) -> list[dict]:
-    """Open perpetual positions. A flat row (zero size) is left out."""
+    """Open perpetual positions. A flat row (zero size) is left out.
+
+    A one-way row is side BOTH, or has no side. Its amount is signed, so
+    the row is shown as LONG or SHORT with the absolute size.
+    """
     if not isinstance(raw_rows, list):
         return []
     rows: list[dict] = []
@@ -299,10 +324,11 @@ def perp_rows(raw_rows: object) -> list[dict]:
             amount = _num(raw.get("amount"))
         if amount is None or amount == 0:
             continue
-        amount = abs(amount)
-        side = side_label(raw.get("position_side") or raw.get("side"))
+        raw_side = raw.get("position_side") or raw.get("side")
+        side = side_label(raw_side) or one_way_side(raw_side, amount)
         if side not in ("LONG", "SHORT"):
             continue
+        amount = abs(amount)
         connector = str(raw.get("connector_name") or raw.get("connector") or "")
         pair = market_pair(raw.get("trading_pair") or raw.get("symbol"))
         account = str(raw.get("account_name") or raw.get("account") or "")
@@ -343,6 +369,109 @@ def perp_rows(raw_rows: object) -> list[dict]:
             }
         )
     return rows
+
+
+# Portfolio state stores the wallet as ``units`` (Binance walletBalance).
+# ``value`` is that wallet marked in USD, so it does not include unrealized
+# PnL. An explicit equity field, when a connector sends one, already does.
+_WALLET_KEYS = ("units", "total_balance", "wallet_balance", "walletBalance")
+_EQUITY_KEYS = ("equity", "margin_balance", "marginBalance", "net_balance")
+_PNL_KEYS = (
+    "unrealized_pnl",
+    "unrealized_pnl_quote",
+    "unrealizedProfit",
+    "total_unrealized_pnl",
+)
+
+
+def connector_balances(state: object, account: str, connector: str) -> list | None:
+    """Balance rows for one connector, or None when that book was not read."""
+    if not isinstance(state, dict):
+        return None
+    account_data = state.get(account)
+    if not isinstance(account_data, dict):
+        return None
+    rows = account_data.get(connector)
+    if not isinstance(rows, list):
+        return None
+    return rows
+
+
+def _field(row: dict, keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        if key not in row:
+            continue
+        number = _num(row.get(key))
+        if number is not None:
+            return number
+    return None
+
+
+def _quote_token(row: dict) -> str:
+    quote = str(row.get("quote") or "")
+    if not quote:
+        pair = str(row.get("trading_pair") or "")
+        quote = pair.split("-", 1)[1] if "-" in pair else ""
+    return quote.upper()
+
+
+def account_summaries(state: object, rows: object) -> list[dict]:
+    """Net balance and unrealized PnL for each open perpetual account.
+
+    Net balance is equity. A balance row that names equity is used as-is.
+    Otherwise it is the quote wallet plus unrealized PnL. Unrealized PnL is
+    the balance field when the row has one, otherwise the sum of the open
+    rows. A missing balance leaves net balance empty and still reports the
+    PnL from the positions.
+    """
+    if not isinstance(rows, list):
+        return []
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") != "perpetual":
+            continue
+        account = str(row.get("account") or "")
+        connector = str(row.get("connector") or "")
+        quote = _quote_token(row)
+        if not account or not connector:
+            continue
+        groups.setdefault((account, connector, quote), []).append(row)
+    summaries = []
+    for (account, connector, quote), group in groups.items():
+        balances = connector_balances(state, account, connector)
+        token = None
+        if balances is not None and quote:
+            for item in balances:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("token") or item.get("asset") or "").upper()
+                if name == quote:
+                    token = item
+                    break
+        explicit_pnl = _field(token, _PNL_KEYS) if token else None
+        equity = _field(token, _EQUITY_KEYS) if token else None
+        wallet = _field(token, _WALLET_KEYS) if token else None
+        if explicit_pnl is None:
+            parts = []
+            for row in group:
+                number = _num(row.get("unrealized_pnl"))
+                if number is not None:
+                    parts.append(number)
+            upnl = sum(parts) if parts else None
+        else:
+            upnl = explicit_pnl
+        if equity is None and wallet is not None and upnl is not None:
+            equity = wallet + upnl
+        summaries.append(
+            {
+                "account": account,
+                "connector": connector,
+                "quote": quote,
+                "net_balance": equity,
+                "unrealized_pnl": upnl,
+            }
+        )
+    return summaries
 
 
 def find_open(

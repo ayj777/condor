@@ -988,8 +988,19 @@ export interface OpenPosition {
   market_ok: boolean;
 }
 
+/** Equity and unrealized PnL for one perpetual account on the positions page. */
+export interface AccountSummary {
+  account: string;
+  connector: string;
+  quote: string;
+  /** Wallet plus unrealized PnL, or an explicit equity field when the venue sends one. */
+  net_balance: number | null;
+  unrealized_pnl: number | null;
+}
+
 export interface OpenPositionsResponse {
   positions: OpenPosition[];
+  summaries?: AccountSummary[];
   errors: string[];
 }
 
